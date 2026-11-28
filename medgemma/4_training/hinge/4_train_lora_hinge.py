@@ -22,7 +22,7 @@ torch.manual_seed(0)
 
 model_path = Path("C:/mimic/models/medgemma-1.5-4b")
 stays_path = Path("C:/mimic/derived/with_splits")
-out_path = Path("C:/mimic/derived/lora_runs/hinge_e2")
+out_path = Path("C:/mimic/derived/lora_runs/hinge_cap_e2")
 resume = None # None for a fresh run, or a checkpoint folder to carry on from
 use_cuda = torch.cuda.is_available()
 question = "Based on the hospital stay above, does this patient currently have atrial fibrillation, heart failure, myocardial infarction or stroke, or which of these are they most at risk of developing?" # goes after the stay text
@@ -34,9 +34,9 @@ batch_size = 4
 lora_lr = 2e-5
 head_lr = 1e-4
 head_scale = 10
-centre_weight = 1.0
+centre_weight = 3.0
 hinge_weight = 1.0
-radius_percentile = 95 # region k holds this % of disease k's recent train dx stays
+radius_percentile = 95 # region k holds this % of disease k's recent train dx stays, capped at half the gap to the nearest other centre
 buffer_size = 1000 # recent train dx distances kept per disease to work out the radius
 eval_every = 1000
 
@@ -51,7 +51,7 @@ with open(stays_path / "splits.csv", newline="") as f:
 with open(stays_path / "stays.json") as f:
     patients = json.load(f)
 
-# building the train and val: dx stays get their disease as label, train also gets the pre stays (label -1)
+# building the train and val: dx stays get their disease as label, both also get the pre stays (label -1), val pre stays are only watched
 train_stays = []
 val_stays = []
 for patient in patients:
@@ -66,6 +66,9 @@ for patient in patients:
         if stay["phase"] == "pre" and split == "jepa_train":
             stay["label"] = -1
             train_stays.append(stay)
+        if stay["phase"] == "pre" and split == "jepa_val":
+            stay["label"] = -1
+            val_stays.append(stay)
 
 
 # LoRA on the attention layers of the language model
@@ -150,21 +153,39 @@ def losses(h, y, scores):
     return ce, centre, hinge
 
 
+def get_radius():
+    """radius_percentile of each disease's recent train dx distances, capped at half the gap to the nearest other centre so regions never overlap"""
+    r = torch.tensor([np.percentile(list(b), radius_percentile) for b in buffers], dtype=torch.float32, device=model.device)
+    gaps = torch.cdist(centres.detach(), centres.detach())
+    gaps.fill_diagonal_(float("inf"))
+    return torch.minimum(r, 0.5 * gaps.min(dim=1).values)
+
+
 def val_score():
-    """balanced accuracy of the head on the val dx stays"""
+    """balanced accuracy of the head on the val dx stays, plus share of val pre stays outside all regions and of val dx stays in 2+ regions"""
     model.eval()
     head.eval()
     preds = []
     labels = []
+    n_inside = []
     with torch.no_grad():
         for i in range(0, len(val_stays), 8):
             batch = val_stays[i:i + 8]
-            scores = head(head_scale * get_vectors(batch))
+            h = get_vectors(batch)
+            scores = head(head_scale * h)
             preds += scores.argmax(dim=1).tolist()
             labels += get_labels(batch).tolist()
+            n_inside += (torch.cdist(h, centres.detach()) < radius).sum(dim=1).tolist()
     model.train()
     head.train()
-    return balanced_accuracy_score(labels, preds)
+    labels = np.array(labels)
+    preds = np.array(preds)
+    n_inside = np.array(n_inside)
+    dx = labels >= 0
+    score = balanced_accuracy_score(labels[dx], preds[dx])
+    pre_outside_all = (n_inside[~dx] == 0).mean()
+    dx_in_2plus = (n_inside[dx] >= 2).mean()
+    return score, pre_outside_all, dx_in_2plus
 
 
 def add_row(file, header, row):
@@ -244,7 +265,8 @@ if resume is not None:
 
 if __name__ == "__main__":
     n_pre = sum(stay["label"] < 0 for stay in train_stays)
-    print(f"train {len(train_stays) - n_pre} dx + {n_pre} pre stays, val {len(val_stays)} stays, {n_steps} steps per epoch")
+    n_val_pre = sum(stay["label"] < 0 for stay in val_stays)
+    print(f"train {len(train_stays) - n_pre} dx + {n_pre} pre stays, val {len(val_stays) - n_val_pre} dx + {n_val_pre} pre stays, {n_steps} steps per epoch")
     out_path.mkdir(parents=True, exist_ok=True)
     train_log = out_path / "train_log.csv"
     val_log = out_path / "val_log.csv"
@@ -285,11 +307,11 @@ if __name__ == "__main__":
                 print(f"epoch {epoch + 1}/{last_epoch}  step {step + 1}/{n_steps}  lr {lr:.2e}  ce {ce.item():.3f}  centre {centre.item():.4f}  hinge {hinge.item():.4f}")
 
             if (step + 1) % eval_every == 0 or step + 1 == n_steps:
-                # radius of each region = the radius_percentile of its recent train dx distances
-                radius = torch.tensor([np.percentile(list(b), radius_percentile) for b in buffers], dtype=torch.float32, device=model.device)
-                score = val_score()
-                add_row(val_log, ["step", "epoch", "val_balanced_accuracy"], [global_step, epoch + 1, score])
-                print(f"epoch {epoch + 1}  step {step + 1}  val balanced accuracy {score:.3f}  radius {radius.tolist()}")
+                radius = get_radius()
+                score, pre_outside_all, dx_in_2plus = val_score()
+                add_row(val_log, ["step", "epoch", "val_balanced_accuracy", "pre_outside_all", "dx_in_2plus"],
+                        [global_step, epoch + 1, score, pre_outside_all, dx_in_2plus])
+                print(f"epoch {epoch + 1}  step {step + 1}  val balanced accuracy {score:.3f}  pre outside all {pre_outside_all:.3f}  dx in 2+ {dx_in_2plus:.3f}  radius {radius.tolist()}")
                 if score > best:
                     best = score
                     save_checkpoint(out_path / "best", epoch, global_step, best)
